@@ -181,8 +181,11 @@ static bool is_valid_subpath(const fs::path & path, const fs::path & subpath) {
     return b_end == b.end();
 }
 
+// the Hub answers 401 for a missing repo as well as for one the user cannot read,
+// and marks a gated repo with its own error code
 static common_json api_get(const std::string & url,
-                           const std::string & token) {
+                           const std::string & token,
+                           hf_repo_status    & status) {
     auto [cli, parts] = common_http_client(url);
 
     httplib::Headers headers = {
@@ -196,6 +199,7 @@ static common_json api_get(const std::string & url,
         LOG_WRN("%s: invalid token, authentication disabled\n", __func__);
     }
 
+    status = HF_REPO_STATUS_OK;
     if (auto res = cli.Get(parts.path, headers)) {
         auto body = res->body;
 
@@ -206,21 +210,43 @@ static common_json api_get(const std::string & url,
             body = common_json::parse(res->body)["error"].get<std::string>();
         } catch (...) { }
 
+        if (res->get_header_value("x-error-code") == "GatedRepo") {
+            status = HF_REPO_STATUS_GATED;
+        } else if (res->status == 401 || res->status == 403 || res->status == 404) {
+            status = HF_REPO_STATUS_NOT_FOUND;
+        } else {
+            status = HF_REPO_STATUS_ERROR;
+        }
+
         throw std::runtime_error("GET failed (" + std::to_string(res->status) + "): " + body);
     } else {
+        status = HF_REPO_STATUS_ERROR;
         throw std::runtime_error("HTTPLIB failed: " + httplib::to_string(res.error()));
     }
 }
 
-static std::string get_repo_commit(const std::string & repo_id,
-                                   const std::string & token) {
+hf_files get_repo_files(const std::string & repo_id,
+                        const std::string & token,
+                        hf_repo_status    & status) {
+    status = HF_REPO_STATUS_OK;
+
+    if (!is_valid_repo_id(repo_id)) {
+        LOG_WRN("%s: invalid repository: %s\n", __func__, repo_id.c_str());
+        status = HF_REPO_STATUS_NOT_FOUND;
+        return {};
+    }
+
+    hf_files files;
+    bool listed = false;
+
     try {
         auto endpoint = common_get_model_endpoint();
-        auto json = api_get(endpoint + "api/models/" + repo_id + "/refs", token);
 
-        if (!json.is_object() ||
-            !json.contains("branches") || !json["branches"].is_array()) {
+        auto refs = api_get(endpoint + "api/models/" + repo_id + "/refs", token, status);
+        if (!refs.is_object() ||
+            !refs.contains("branches") || !refs["branches"].is_array()) {
             LOG_WRN("%s: missing 'branches' for '%s'\n", __func__, repo_id.c_str());
+            status = HF_REPO_STATUS_ERROR;
             return {};
         }
 
@@ -229,7 +255,7 @@ static std::string get_repo_commit(const std::string & repo_id,
         std::string commit;
         fs::path name_path;
 
-        for (const auto & branch : json["branches"]) {
+        for (const auto & branch : refs["branches"]) {
             if (!branch.is_object() ||
                 !branch.contains("name") || !branch["name"].is_string() ||
                 !branch.contains("targetCommit") || !branch["targetCommit"].is_string()) {
@@ -265,44 +291,23 @@ static std::string get_repo_commit(const std::string & repo_id,
 
         if (name.empty() || commit.empty()) {
             LOG_WRN("%s: no valid branch for '%s'\n", __func__, repo_id.c_str());
+            status = HF_REPO_STATUS_ERROR;
             return {};
         }
 
         fs_write_atomic(refs_path / name_path, commit);
-        return commit;
 
-    } catch (const common_json_error & e) {
-        LOG_ERR("%s: JSON error: %s\n", __func__, e.what());
-    } catch (const std::exception & e) {
-        LOG_ERR("%s: error: %s\n", __func__, e.what());
-    }
-    return {};
-}
+        fs::path blobs_path = get_repo_path(repo_id) / "blobs";
+        fs::path commit_path = get_repo_path(repo_id) / "snapshots" / commit;
 
-hf_files get_repo_files(const std::string & repo_id,
-                        const std::string & token) {
-    if (!is_valid_repo_id(repo_id)) {
-        LOG_WRN("%s: invalid repository: %s\n", __func__, repo_id.c_str());
-        return {};
-    }
+        // the repo and its commit resolved, so a 404 from the tree call is not a missing repo
+        listed = true;
 
-    std::string commit = get_repo_commit(repo_id, token);
-    if (commit.empty()) {
-        LOG_WRN("%s: failed to resolve commit for %s\n", __func__, repo_id.c_str());
-        return {};
-    }
-
-    fs::path blobs_path = get_repo_path(repo_id) / "blobs";
-    fs::path commit_path = get_repo_path(repo_id) / "snapshots" / commit;
-
-    hf_files files;
-
-    try {
-        auto endpoint = common_get_model_endpoint();
-        auto json = api_get(endpoint + "api/models/" + repo_id + "/tree/" + commit + "?recursive=true", token);
+        auto json = api_get(endpoint + "api/models/" + repo_id + "/tree/" + commit + "?recursive=true", token, status);
 
         if (!json.is_array()) {
             LOG_WRN("%s: response is not an array for '%s'\n", __func__, repo_id.c_str());
+            status = HF_REPO_STATUS_ERROR;
             return {};
         }
 
@@ -351,10 +356,12 @@ hf_files get_repo_files(const std::string & repo_id,
 
             files.push_back(file);
         }
-    } catch (const common_json_error & e) {
-        LOG_ERR("%s: JSON error: %s\n", __func__, e.what());
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
+        // keep the status api_get set, a local failure is an error
+        if (status == HF_REPO_STATUS_OK || (status == HF_REPO_STATUS_NOT_FOUND && listed)) {
+            status = HF_REPO_STATUS_ERROR;
+        }
     }
     return files;
 }

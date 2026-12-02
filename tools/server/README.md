@@ -2566,11 +2566,21 @@ Response (error, cannot start the download):
 {
   "error": {
     "code": 400,
-    "message": "model validation failed, unable to download",
+    "message": "model 'ggml-org/gemma-3-4b-it-GGUF:Q9_Z' resolves no file to download",
     "type": "invalid_request_error"
   }
 }
 ```
+
+When the repo does not resolve, the error says which problem it is, so a client can tell the fixes apart:
+
+| Problem | `code` | `type` |
+| --- | --- | --- |
+| The repo is gated and the given token has no access | 403 | `permission_error` |
+| The repo does not exist, or it is private and the token cannot read it | 404 | `not_found_error` |
+| Hugging Face could not be reached or answered unexpectedly | 503 | `unavailable_error` |
+
+The Hub marks a gated repo with its `X-Error-Code: GatedRepo` header and answers 401 for a missing repo, a private one and a rejected token alike, so only a gated repo reports 403; a repo that lists but lacks the requested quant keeps the `invalid_request_error` above.
 
 ### DELETE `/models`: Delete a model from cache
 

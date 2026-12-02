@@ -19,10 +19,20 @@ struct hf_file {
 
 using hf_files = std::vector<hf_file>;
 
-// Get files from HF API
+// why a listing came back empty, so a caller can tell a gated repo from a
+// missing one and from a request that failed
+enum hf_repo_status {
+    HF_REPO_STATUS_OK,        // the repo was listed
+    HF_REPO_STATUS_NOT_FOUND, // no such repo, or one the given token cannot read
+    HF_REPO_STATUS_GATED,     // the repo is gated and the user has no access
+    HF_REPO_STATUS_ERROR,     // the request failed
+};
+
+// Get files from HF API. On failure `files` is empty and `status` says why.
 hf_files get_repo_files(
     const std::string & repo_id,
-    const std::string & token
+    const std::string & token,
+    hf_repo_status    & status
 );
 
 hf_files get_cached_files(const std::string & repo_id = {});

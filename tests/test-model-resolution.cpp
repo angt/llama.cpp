@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <thread>
 #include <string>
 #include <vector>
@@ -51,10 +52,17 @@ static std::map<std::string, std::vector<std::string>> g_repos;
 
 static const char * COMMIT = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+// a repo whose /refs call answers 200 but names no usable branch
+static std::set<std::string> g_empty_refs;
+
 // the server lives in main, so its destructor runs before the static teardown
 // tears down the winsock state httplib brings in
 static void serve_repos(httplib::Server & server) {
     server.Get(R"(/api/models/(.+)/refs)", [](const httplib::Request & req, httplib::Response & res) {
+        if (g_empty_refs.count(req.matches[1])) {
+            res.set_content(common_json{{"branches", common_json::array()}}.dump(), "application/json");
+            return;
+        }
         if (g_repos.count(req.matches[1])) {
             res.set_content(common_json{{"branches", common_json::array({ common_json{{"name", "main"}, {"targetCommit", COMMIT}} })}}.dump(),
                             "application/json");
@@ -378,6 +386,35 @@ static void cache_put(const std::string & repo_id, const std::string & path) {
     if (!fs::exists(ref)) {
         std::ofstream(ref) << COMMIT << "\n";
     }
+}
+
+//
+// a listing that resolves no file: the repo lists but lacks the tag, or its
+// /refs answers 200 and names no usable branch
+//
+
+static void test_repo_status() {
+    printf("test-model-resolution: repo status\n");
+
+    // a listed repo keeps OK for a tag it lacks, so the caller reports the tag
+    g_context = "listed repo, missing quant";
+    g_repos["test/tags"] = {"model-Q4_K_M.gguf", "model-Q8_0.gguf"};
+
+    auto plan = common_download_get_hf_plan(model_ref("test/tags:Q9_Z"), common_download_opts{});
+    REQUIRE(plan.primary.path.empty());
+    REQUIRE(plan.repo_status == hf_cache::HF_REPO_STATUS_OK);
+
+    g_repos.clear();
+
+    // a 200 /refs that names no usable branch is an error, not a listed repo
+    g_context = "empty refs";
+    g_empty_refs.insert("test/empty-refs");
+
+    auto empty = common_download_get_hf_plan(model_ref("test/empty-refs:Q8_0"), common_download_opts{});
+    REQUIRE(empty.primary.path.empty());
+    REQUIRE(empty.repo_status == hf_cache::HF_REPO_STATUS_ERROR);
+
+    g_empty_refs.clear();
 }
 
 //
@@ -2916,6 +2953,7 @@ int main(void) {
     common_set_env("MODEL_ENDPOINT", "http://127.0.0.1:" + std::to_string(port) + "/");
 
     test_plan_resolution();
+    test_repo_status();
     test_plan_partials();
     test_sidecar_removal();
     test_shared_removal();

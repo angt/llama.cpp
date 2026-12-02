@@ -544,6 +544,19 @@ static common_download_opts sidecar_download_opts(const common_params & params, 
     return opts;
 }
 
+// the error of a repo that did not list: the Hub answers 401 for a missing repo
+// too, so only its gated code answers 403
+static json repo_status_error(hf_cache::hf_repo_status status) {
+    switch (status) {
+        case hf_cache::HF_REPO_STATUS_GATED:
+            return format_error_response("model is gated, request access to it on Hugging Face and set a token with --hf-token", ERROR_TYPE_PERMISSION);
+        case hf_cache::HF_REPO_STATUS_NOT_FOUND:
+            return format_error_response("model was not found on Hugging Face, check the repo name or set a token if it is private", ERROR_TYPE_NOT_FOUND);
+        default:
+            return format_error_response("model could not be listed from Hugging Face, retry later", ERROR_TYPE_UNAVAILABLE);
+    }
+}
+
 // the HF repo a model resolves from: a preset names its own, a cached model is
 // listed under it, and a local file or a models dir entry has none
 static std::string model_hf_repo(const server_model_meta & meta) {
@@ -2388,6 +2401,12 @@ void server_models_routes::init_routes() {
 
         // a tag that resolves no file has nothing to download
         if (plan.preset.path.empty() && plan.primary.path.empty() && common_download_plan_sidecars(plan).empty()) {
+            // the repo did not list at all: say why
+            if (plan.repo_status != hf_cache::HF_REPO_STATUS_OK) {
+                res_err(res, repo_status_error(plan.repo_status));
+                return res;
+            }
+
             throw std::invalid_argument("model '" + name + "' resolves no file to download");
         }
 

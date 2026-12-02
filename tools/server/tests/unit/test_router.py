@@ -903,6 +903,87 @@ def test_router_download_unresolved_tag():
     assert model not in _get_model_ids(is_reload=False)
 
 
+def _start_fake_hub(respond):
+    """A fake Hub on the loopback: `respond(path)` gives (status, headers, body), so the
+    server's error mapping runs without the network or the live Hub."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            status, headers, body = respond(self.path)
+            body = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    hub = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=hub.serve_forever, daemon=True).start()
+    return hub
+
+
+@pytest.mark.parametrize(
+    "status,headers,expected_code,expected_type,expected_message",
+    [
+        (401, {"X-Error-Code": "GatedRepo"}, 403, "permission_error", "model is gated"),
+        (401, {},                            404, "not_found_error",    "model was not found"),
+        (500, {},                            503, "unavailable_error",  "could not be listed"),
+    ],
+)
+def test_router_download_repo_errors(status, headers, expected_code, expected_type, expected_message, monkeypatch):
+    """A repo that does not list answers with its own error, so a client can tell a gated
+    repo from a missing one and from a failed request."""
+    global server
+    hub = _start_fake_hub(lambda path: (status, headers, {"error": "upstream error"}))
+    monkeypatch.setenv("HF_ENDPOINT", f"http://127.0.0.1:{hub.server_port}/")
+
+    try:
+        server.offline = False
+        server.llama_cache = _own_cache(f"cache_repo_error_{status}_{bool(headers)}")
+        server.start()
+        res = server.make_request("POST", "/models", data={"model": "test-org/test-repo:Q8_0"})
+        assert res.status_code == expected_code
+        assert res.body["error"]["type"] == expected_type
+        assert expected_message in res.body["error"]["message"]
+    finally:
+        server.stop()
+        hub.shutdown()
+
+
+def test_router_download_repo_error_after_listing(monkeypatch):
+    """A repo that lists but fails to answer for its tree is a fetch failure, not a
+    missing repo: the name was already resolved."""
+    global server
+    commit = "a" * 40
+
+    def respond(path):
+        if path.endswith("/refs"):
+            return 200, {}, {"branches": [{"name": "main", "targetCommit": commit}]}
+        if "/tree/" in path:
+            return 404, {}, {"error": "no such commit"}
+        return 500, {}, {"error": "unexpected"}
+
+    hub = _start_fake_hub(respond)
+    monkeypatch.setenv("HF_ENDPOINT", f"http://127.0.0.1:{hub.server_port}/")
+
+    try:
+        server.offline = False
+        server.llama_cache = _own_cache("cache_repo_error_after_listing")
+        server.start()
+        res = server.make_request("POST", "/models", data={"model": "test-org/test-repo:Q8_0"})
+        assert res.status_code == 503
+        assert res.body["error"]["type"] == "unavailable_error"
+    finally:
+        server.stop()
+        hub.shutdown()
+
+
 def test_router_download_drops_stale_partials():
     """Posting a recorded download again deletes the partials its new plan no longer writes."""
     global server

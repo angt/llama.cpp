@@ -824,10 +824,13 @@ common_download_hf_plan common_download_get_hf_plan(const common_params_model & 
     auto [repo, tag] = common_download_split_repo_tag(model.hf_repo);
 
     if (!opts.offline) {
-        all = hf_cache::get_repo_files(repo, opts.bearer_token);
+        all = hf_cache::get_repo_files(repo, opts.bearer_token, plan.repo_status);
     }
     if (all.empty()) {
         all = hf_cache::get_cached_files(repo);
+        if (!all.empty()) {
+            plan.repo_status = hf_cache::HF_REPO_STATUS_OK;
+        }
     }
     if (all.empty()) {
         return plan;
